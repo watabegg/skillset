@@ -11,10 +11,11 @@ from pathlib import Path
 import secrets
 import stat
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .config import source_problem
 from .models import Journal, Operation, Plan, State, operation_from_json, state_from_json, validate_destination
+from .settings import DESTINATIONS, current as current_target, digest
 from .planner import plan_remove, plan_set
 
 
@@ -100,12 +101,14 @@ def validate_internal_layout(root: Path) -> None:
 
 
 def validate_managed_parents(root: Path, destinations: set[str] | tuple[str, ...] | list[str]) -> None:
-    """Check relevant .agents/.claude parents without following symlinks."""
+    """Check relevant managed parents without following symlinks."""
     for destination in destinations:
         relative = validate_destination(destination)
-        first, second, _name = relative.split("/")
-        _check_directory(root / first, label=f"{first} parent")
-        _check_directory(root / first / second, label=f"{first}/{second} parent")
+        parent = root
+        for part in relative.split("/")[:-1]:
+            parent /= part
+            _check_directory(parent, label=f"{parent} parent")
+
 
 
 def _read_json_file(path: Path) -> object:
@@ -117,8 +120,9 @@ def _read_json_file(path: Path) -> object:
 
 
 def _journal_from_json(value: object) -> Journal:
-    if not isinstance(value, dict) or set(value) != {"schema_version", "before", "after", "operations"}:
-        raise ValueError("journal must contain schema_version, before, after, and operations only")
+    required = {"schema_version", "before", "after", "operations"}
+    if not isinstance(value, dict) or set(value) - {"settings_before"} != required:
+        raise ValueError("invalid journal fields")
     version = value["schema_version"]
     if type(version) is not int or version != 1:
         raise ValueError("unsupported journal schema_version")
@@ -149,7 +153,21 @@ def _journal_from_json(value: object) -> Journal:
     }
     if not changed_links.issubset(set(destinations)):
         raise ValueError("journal omits a changed link from operations")
-    return Journal(before=before, after=after, operations=operations)
+    # Older journals have no settings backup. Keep them readable for status.
+    backups = value.get("settings_before", {})
+    if "settings_before" in value:
+        if not isinstance(backups, dict) or set(backups) != set(destinations) & DESTINATIONS:
+            raise ValueError("journal settings backups do not match operations")
+        for operation in operations:
+            if operation.destination not in backups:
+                continue
+            text = backups[operation.destination]
+            if text is None and operation.action != "update":
+                continue
+            if (operation.action == "add" or not isinstance(text, str)
+                    or digest(text.encode()) != before.links[operation.destination]):
+                raise ValueError("invalid settings backup in journal")
+    return Journal(before, after, operations, backups)
 
 
 def load_snapshot(root: Path) -> Snapshot:
@@ -202,16 +220,6 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _current_target(path: Path) -> tuple[bool, str | None, bool]:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False, None, False
-    if stat.S_ISLNK(info.st_mode):
-        return True, os.readlink(path), True
-    return True, None, False
-
-
 def _ensure_parent_directories(root: Path, destination: str) -> Path:
     relative = validate_destination(destination)
     parts = relative.split("/")
@@ -228,17 +236,34 @@ def _ensure_parent_directories(root: Path, destination: str) -> Path:
 
 
 def _check_expected(operation: Operation, path: Path) -> tuple[bool, str | None, bool]:
-    exists, raw_target, is_link = _current_target(path)
+    exists, raw_target, valid_type = current_target(path, operation.destination)
     if operation.action == "add":
         if exists:
             raise ConcurrentChangeError(f"destination appeared after planning: {path}")
     elif operation.action == "update":
-        if not exists or not is_link or raw_target != operation.previous_source:
-            raise ConcurrentChangeError(f"owned link changed after planning: {path}")
+        if not exists or not valid_type or raw_target != operation.previous_source:
+            raise ConcurrentChangeError(f"managed destination changed after planning: {path}")
     elif operation.action == "remove":
-        if exists and (not is_link or raw_target != operation.source):
-            raise ConcurrentChangeError(f"owned link changed after planning: {path}")
-    return exists, raw_target, is_link
+        if exists and (not valid_type or raw_target != operation.source):
+            raise ConcurrentChangeError(f"managed destination changed after planning: {path}")
+    return exists, raw_target, valid_type
+
+
+def _install_settings(operation: Operation, destination: Path, data: bytes) -> None:
+    fd, name = tempfile.mkstemp(prefix=".skillset-settings-", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _check_expected(operation, destination)
+        if operation.action == "add":
+            os.link(name, destination)
+        else:
+            os.replace(name, destination)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    _fsync_directory(destination.parent)
 
 
 def _install_link(operation: Operation, destination: Path) -> None:
@@ -251,9 +276,9 @@ def _install_link(operation: Operation, destination: Path) -> None:
     temp_link = destination.parent / f".skillset-link-{secrets.token_hex(8)}"
     os.symlink(operation.source, temp_link)
     try:
-        exists, raw_target, is_link = _current_target(destination)
-        if not exists or not is_link or raw_target != operation.previous_source:
-            raise ConcurrentChangeError(f"owned link changed after planning: {destination}")
+        exists, raw_target, valid_type = current_target(destination, operation.destination)
+        if not exists or not valid_type or raw_target != operation.previous_source:
+            raise ConcurrentChangeError(f"managed destination changed after planning: {destination}")
         os.replace(temp_link, destination)
     finally:
         try:
@@ -299,6 +324,10 @@ def _replan(root: Path, state: State, requested: Plan) -> Plan:
         return plan_remove(root, state)
     unavailable: set[str] = set()
     for destination, source in requested.after.links.items():
+        if destination in DESTINATIONS:
+            if destination not in requested.files or digest(requested.files[destination]) != source:
+                raise ConcurrentChangeError("settings content does not match plan")
+            continue
         skill = destination.rsplit("/", 1)[-1]
         if source_problem(skill, Path(source)) is not None:
             unavailable.add(source)
@@ -307,6 +336,7 @@ def _replan(root: Path, state: State, requested: Plan) -> Plan:
         state,
         requested.after.links,
         active_set=requested.after.active_set,
+        files=requested.files,
         unavailable_sources=unavailable,
     )
 
@@ -318,7 +348,32 @@ def _raise_for_plan(plan: Plan) -> None:
         raise SelectedSourceError("a selected skill source is unavailable")
 
 
-def execute_plan(root: Path, expected_before: State, requested: Plan) -> None:
+def _settings_before(root: Path, operations: tuple[Operation, ...]) -> dict[str, str | None]:
+    backups: dict[str, str | None] = {}
+    for operation in operations:
+        name = operation.destination
+        if name not in DESTINATIONS:
+            continue
+        path = root / name
+        exists, token, _ = _check_expected(operation, path)
+        if not exists:
+            backups[name] = None
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ConcurrentChangeError(f"unsafe settings file: {path}")
+            data = stream.read()
+        if digest(data) != token:
+            raise ConcurrentChangeError(f"settings changed during backup: {path}")
+        backups[name] = data.decode()
+    return backups
+
+
+def execute_plan(
+    root: Path, expected_before: State, requested: Plan, *, before_write: Callable[[], None] | None = None
+) -> None:
     """Apply a preflighted plan under flock, leaving pending.json on failure."""
     validate_internal_layout(root)
     validate_managed_parents(root, tuple(set(expected_before.links) | set(requested.after.links)))
@@ -336,6 +391,8 @@ def execute_plan(root: Path, expected_before: State, requested: Plan) -> None:
         current = load_snapshot(root)
         if current.journal is not None:
             raise PendingJournalError("pending journal requires manual recovery")
+        if current.state != expected_before:
+            raise ConcurrentChangeError("state changed while acquiring project lock")
         replan = _replan(root, current.state, requested)
         _raise_for_plan(replan)
         relevant = tuple(set(current.state.links) | set(replan.after.links))
@@ -346,7 +403,10 @@ def execute_plan(root: Path, expected_before: State, requested: Plan) -> None:
         journal_path = root / ".skillset" / "pending.json"
         if _exists(journal_path):
             raise PendingJournalError("pending journal requires manual recovery")
-        journal = Journal(current.state, replan.after, replan.operations)
+        backups = _settings_before(root, replan.operations)
+        journal = Journal(current.state, replan.after, replan.operations, backups)
+        if before_write is not None:
+            before_write()
         _write_json_atomic(journal_path, journal.to_json())
 
         for operation in sorted(replan.operations, key=lambda item: item.destination):
@@ -356,10 +416,15 @@ def execute_plan(root: Path, expected_before: State, requested: Plan) -> None:
                 destination = root / operation.destination
             else:
                 destination = _ensure_parent_directories(root, operation.destination)
-            exists, _target, _is_link = _check_expected(operation, destination)
+            exists, _target, _valid_type = _check_expected(operation, destination)
             if operation.action == "remove":
                 if exists:
+                    if operation.destination in backups and backups[operation.destination] is None:
+                        raise ConcurrentChangeError(f"settings appeared after backup: {destination}")
                     destination.unlink()
+                    _fsync_directory(destination.parent)
+            elif operation.destination in DESTINATIONS:
+                _install_settings(operation, destination, replan.files[operation.destination])
             else:
                 _install_link(operation, destination)
 

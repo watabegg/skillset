@@ -10,6 +10,7 @@ import stat
 from typing import Any
 
 from .models import Config, SkillSet, valid_skill_name
+from .settings import render
 
 
 class ConfigError(ValueError):
@@ -116,8 +117,9 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
     for name, raw_set in raw_sets.items():
         if not isinstance(name, str) or not name:
             raise ConfigError("set names must be nonempty strings")
-        if not isinstance(raw_set, dict) or set(raw_set) != {"agents", "skills"}:
-            raise ConfigError(f"set {name!r} must contain agents and skills only")
+        if (not isinstance(raw_set, dict) or not {"agents", "skills"} <= set(raw_set)
+                or set(raw_set) - {"agents", "skills", "settings", "settings_at_root"}):
+            raise ConfigError(f"set {name!r} requires agents and skills, with optional settings and settings_at_root")
 
         raw_agents = raw_set["agents"]
         if not isinstance(raw_agents, list) or not raw_agents:
@@ -138,7 +140,14 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
             if not valid_skill_name(skill):
                 raise ConfigError(f"set {name!r}: invalid skill name {skill!r}")
             skills[skill] = _source_path(source, set_name=name, skill=skill)
-        sets[name] = SkillSet(name=name, agents=tuple(agents), skills=skills)
+        at_root = raw_set.get("settings_at_root", False)
+        if not isinstance(at_root, bool):
+            raise ConfigError(f"set {name!r}: settings_at_root must be boolean")
+        try:
+            files = render(raw_set.get("settings", {}), agents)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ConfigError(f"set {name!r}: invalid settings: {exc}") from None
+        sets[name] = SkillSet(name, tuple(agents), skills, files, at_root)
     raw_roots = value.get("roots", {})
     if not isinstance(raw_roots, dict):
         raise ConfigError("roots must be an object")

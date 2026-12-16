@@ -12,6 +12,18 @@
       "skills": {
         "client-a-artifacts": "~/client-a/agent-skills/skills/client-a-artifacts",
         "gh-pr-ci-followup": "~/client-a/agent-skills/skills/gh-pr-ci-followup"
+      },
+      "settings": {
+        "codex": {
+          "mcp_servers": {"demo": {"command": "demo-mcp"}},
+          "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]},
+          "plugins": {"demo@local": {"enabled": true}}
+        },
+        "claude": {
+          "mcpServers": {"demo": {"type": "stdio", "command": "demo-mcp"}},
+          "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]},
+          "enabledPlugins": {"demo@local": true}
+        }
       }
     }
   }

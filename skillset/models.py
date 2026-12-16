@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
 from typing import Any
+
+from .settings import DESTINATIONS
 
 
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -18,9 +20,11 @@ def valid_skill_name(value: object) -> bool:
 
 
 def validate_destination(value: object) -> str:
-    """Validate and return an allowed repo-relative skill destination."""
+    """Validate and return an allowed project-relative destination."""
     if not isinstance(value, str):
         raise ValueError("destination must be a string")
+    if value in DESTINATIONS:
+        return value
     for prefix in DESTINATION_PREFIXES:
         if value.startswith(prefix) and valid_skill_name(value[len(prefix) :]):
             return value
@@ -43,11 +47,24 @@ def validate_absolute_source(value: object) -> str:
     return value
 
 
+def validate_source(destination: str, value: object) -> str:
+    if destination in DESTINATIONS:
+        if not isinstance(value, str) or not re.fullmatch("sha256:[a-f0-9]{64}", value):
+            raise ValueError("expected a managed settings digest")
+        return value
+    return validate_absolute_source(value)
+
+
 @dataclass(frozen=True)
 class SkillSet:
     name: str
     agents: tuple[str, ...]
     skills: dict[str, Path]
+    files: dict[str, bytes] = field(default_factory=dict, repr=False)
+    settings_at_root: bool = False
+
+    def for_workspace(self) -> SkillSet:
+        return replace(self, skills={}, files=self.files if self.settings_at_root else {})
 
 
 @dataclass(frozen=True)
@@ -97,6 +114,7 @@ class Plan:
     rows: tuple[DiffRow, ...]
     operations: tuple[Operation, ...]
     after: State
+    files: dict[str, bytes] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -104,6 +122,7 @@ class Journal:
     before: State
     after: State
     operations: tuple[Operation, ...]
+    settings_before: dict[str, str | None] = field(default_factory=dict, repr=False)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -111,6 +130,7 @@ class Journal:
             "before": self.before.to_json(),
             "after": self.after.to_json(),
             "operations": [op.to_json() for op in self.operations],
+            **({"settings_before": self.settings_before} if self.settings_before else {}),
         }
 
 
@@ -128,7 +148,8 @@ def state_from_json(value: object) -> State:
         raise ValueError("links must be an object")
     links: dict[str, str] = {}
     for destination, source in raw_links.items():
-        links[validate_destination(destination)] = validate_absolute_source(source)
+        validate_destination(destination)
+        links[destination] = validate_source(destination, source)
     if active_set is None and links:
         raise ValueError("unmanaged state cannot own links")
     return State(active_set=active_set, links=links)
@@ -146,10 +167,10 @@ def operation_from_json(value: object) -> Operation:
     if action not in ("add", "update", "remove"):
         raise ValueError("unknown operation action")
     destination = validate_destination(value["destination"])
-    source = validate_absolute_source(value["source"])
+    source = validate_source(destination, value["source"])
     previous = value["previous_source"]
     if previous is not None:
-        previous = validate_absolute_source(previous)
+        previous = validate_source(destination, previous)
     if action == "update" and (previous is None or previous == source):
         raise ValueError("update requires a different previous_source")
     if action in ("add", "remove") and previous is not None:

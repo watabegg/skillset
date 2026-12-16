@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from skillset.models import Journal, State
 from skillset.planner import plan_remove, plan_set
+from skillset.settings import CLAUDE_LOCAL, CLAUDE_MCP, CODEX, digest
 from skillset.storage import (
     ConcurrentChangeError,
     CorruptStoreError,
@@ -198,6 +199,59 @@ class StorageTests(unittest.TestCase):
         execute_plan(self.root, restored.state, plan)
         self.assertEqual(load_snapshot(self.root).state, plan.after)
         self.assertIsNone(load_snapshot(self.root).journal)
+
+    def test_interrupted_settings_switch_can_restore_deleted_and_replaced_files(self) -> None:
+        from skillset import storage
+
+        original = {CLAUDE_LOCAL: b'{"hooks":{}}\n', CODEX: 'name = "元の設定"\r\n'.encode()}
+        replacement = {CODEX: b'name = "new"\n', CLAUDE_MCP: b'{"mcpServers":{}}\n'}
+
+        def switch(state, files):
+            return plan_set(
+                self.root, state, {path: digest(data) for path, data in files.items()},
+                active_set="team", files=files,
+            )
+
+        initial = switch(State(), original)
+        execute_plan(self.root, State(), initial)
+        plan = switch(initial.after, replacement)
+        install = storage._install_settings
+
+        def interrupt(operation, path, data):
+            if operation.destination == CLAUDE_MCP:
+                raise OSError("injected interruption")
+            install(operation, path, data)
+
+        with patch("skillset.storage._install_settings", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "injected interruption"):
+                execute_plan(self.root, initial.after, plan)
+        pending = self.root / ".skillset/pending.json"
+        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.root / CLAUDE_LOCAL).exists())
+        self.assertEqual((self.root / CODEX).read_bytes(), replacement[CODEX])
+        journal = load_snapshot(self.root).journal
+        self.assertIsNone(journal.settings_before[CLAUDE_MCP])
+        self.assertNotIn("元の設定", repr(journal))
+        with self.assertRaises(PendingJournalError):
+            execute_plan(self.root, initial.after, plan)
+
+        # A modified backup must never be presented as a valid recovery record.
+        invalid = json.loads(pending.read_text())
+        invalid["settings_before"][CODEX] = "tampered"
+        pending.write_text(json.dumps(invalid))
+        with self.assertRaisesRegex(CorruptStoreError, "invalid settings backup"):
+            load_snapshot(self.root)
+        pending.write_text(json.dumps(journal.to_json()))
+
+        for name, data in original.items():
+            restored = journal.settings_before[name].encode()
+            self.assertEqual(restored, data)
+            self.assertEqual(digest(restored), journal.before.links[name])
+            (self.root / name).write_bytes(restored)
+        pending.unlink()
+        execute_plan(self.root, initial.after, plan)
+        self.assertFalse(pending.exists())
+        self.assertEqual(load_snapshot(self.root).state, plan.after)
 
     def test_destination_tamper_after_journal_is_preserved(self) -> None:
         from skillset import storage

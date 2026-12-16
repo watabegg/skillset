@@ -2,21 +2,10 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-from .models import DiffRow, Operation, Plan, State, validate_absolute_source, validate_destination
-
-
-def _current_link(path: Path) -> tuple[bool, str | None, bool]:
-    """Return (exists, raw symlink target, is_symlink), following no links."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False, None, False
-    if os.path.islink(path):
-        return True, os.readlink(path), True
-    return True, None, False
+from .models import DiffRow, Operation, Plan, State, validate_destination, validate_source
+from .settings import DESTINATIONS, current
 
 
 def plan_set(
@@ -25,12 +14,16 @@ def plan_set(
     desired: dict[str, str],
     *,
     active_set: str,
+    files: dict[str, bytes] | None = None,
     unavailable_sources: set[str] | None = None,
 ) -> Plan:
     """Plan an apply/switch without touching the filesystem."""
     unavailable = unavailable_sources or set()
+    files = files or {}
+    if set(files) != set(desired) & DESTINATIONS:
+        raise ValueError("settings content must match selected destinations")
     normalized_desired = {
-        validate_destination(destination): validate_absolute_source(source)
+        validate_destination(destination): validate_source(destination, source)
         for destination, source in desired.items()
     }
     rows: list[DiffRow] = []
@@ -38,7 +31,7 @@ def plan_set(
 
     for destination in sorted(set(state.links) | set(normalized_desired)):
         path = root / destination
-        exists, raw_target, is_link = _current_link(path)
+        exists, token, valid_type = current(path, destination)
         old_source = state.links.get(destination)
         new_source = normalized_desired.get(destination)
 
@@ -54,7 +47,7 @@ def plan_set(
             continue
 
         # The ownership check always precedes source availability checks.
-        if exists and (not is_link or raw_target != old_source):
+        if exists and (not valid_type or token != old_source):
             rows.append(DiffRow("conflict", destination, new_source or old_source))
             continue
 
@@ -81,7 +74,7 @@ def plan_set(
             operations.append(Operation("update", destination, new_source, old_source))
 
     after = State(active_set=active_set, links=normalized_desired)
-    return Plan(tuple(rows), tuple(operations), after)
+    return Plan(tuple(rows), tuple(operations), after, files)
 
 
 def plan_remove(root: Path, state: State) -> Plan:
@@ -90,8 +83,8 @@ def plan_remove(root: Path, state: State) -> Plan:
     operations: list[Operation] = []
     for destination in sorted(state.links):
         source = state.links[destination]
-        exists, raw_target, is_link = _current_link(root / destination)
-        if exists and (not is_link or raw_target != source):
+        exists, token, valid_type = current(root / destination, destination)
+        if exists and (not valid_type or token != source):
             rows.append(DiffRow("conflict", destination, source))
         else:
             rows.append(DiffRow("remove", destination, source))
@@ -104,12 +97,12 @@ def inspect_recorded(root: Path, state: State, *, check_source) -> tuple[DiffRow
     rows: list[DiffRow] = []
     for destination in sorted(state.links):
         source = state.links[destination]
-        exists, raw_target, is_link = _current_link(root / destination)
-        if exists and (not is_link or raw_target != source):
+        exists, token, valid_type = current(root / destination, destination)
+        if exists and (not valid_type or token != source):
             label = "conflict"
         elif not exists:
             label = "broken"
-        elif check_source(Path(source)) is not None:
+        elif destination not in DESTINATIONS and check_source(Path(source)) is not None:
             label = "broken"
         else:
             label = "keep"

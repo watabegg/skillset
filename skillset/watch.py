@@ -851,7 +851,7 @@ class _WatchDaemon:
         if not self._in_scope_directory(config, start):
             return []
         try:
-            projects = auto.discover_projects(config, start=start)
+            projects = auto.discover_sync_targets(config, start=start)
         except Exception as exc:
             print(f"watch: cannot discover projects under {start}: {exc}", file=sys.stderr, flush=True)
             return []

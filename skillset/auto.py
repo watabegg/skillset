@@ -13,8 +13,9 @@ from typing import Iterator, Sequence
 
 from .cli import _check_sources_are_outside_managed_trees, _destination_map, _print_header, _print_rows, _unavailable_sources
 from .config import ConfigError, load_config
-from .models import Config, Plan
-from .planner import plan_set
+from .models import Config, Plan, State
+from .planner import plan_remove, plan_set
+from .settings import DESTINATIONS
 from .storage import (
     ConcurrentChangeError,
     CorruptStoreError,
@@ -33,6 +34,7 @@ IGNORED_DIRS = {
     ".skillset",
     ".agents",
     ".claude",
+    ".codex",
     "node_modules",
     ".venv",
     "venv",
@@ -326,7 +328,10 @@ def _append_missing_excludes_locked(path: Path, lines: Sequence[bytes]) -> bool:
             raise UnsafePathError(f"unsafe Git info/exclude: expected an ordinary file at {path}")
         offset = 0
         while offset < len(payload):
-            offset += os.write(descriptor, payload[offset:])
+            count = os.write(descriptor, payload[offset:])
+            if not count:
+                raise OSError(f"no progress writing Git info/exclude: {path}")
+            offset += count
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -371,6 +376,51 @@ def _print_custom_conflict(
     print(f"conflict\t{absolute}\t{message}")
 
 
+def _execute_with_excludes(root: Path, state: State, plan: Plan, exclude: Path) -> bool:
+    """Install ignores after locked validation, before any private contents hit disk."""
+    lines = _exclude_lines(tuple(plan.after.links))
+    updated: bool | None = None
+
+    def install_excludes() -> None:
+        nonlocal updated
+        updated = _append_missing_excludes_locked(exclude, lines)
+
+    with _exclude_lock(exclude):
+        _preflight_exclude(exclude)
+        execute_plan(root, state, plan, before_write=install_excludes)
+        if updated is None:  # A no-op may still need to repair missing excludes.
+            install_excludes()
+    return bool(updated)
+
+
+def _settings_root(config: Config, root: Path) -> bool:
+    """Also manage a registered non-Git workspace used to launch clients directly."""
+    name = config.roots.get(root)
+    if name is None or not root.is_dir():
+        return False
+    if (root.resolve() != root or os.path.lexists(root / ".git")
+            or Path.home().resolve().is_relative_to(root)):
+        return False
+    # Let load_snapshot validate potential opt-outs, even if metadata is unsafe.
+    if not config.sets[name].settings_at_root and not os.path.lexists(root / ".skillset"):
+        return False
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--git-dir"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode != 0
+
+
+def discover_sync_targets(config: Config, start: Path | None = None) -> list[Path]:
+    """Use the same scope for full sync and incremental watch scans."""
+    projects = discover_projects(config, start=start)
+    boundary = _normalized(start) if start is not None else None
+    projects.extend(
+        root for root in config.roots
+        if (boundary is None or root.is_relative_to(boundary)) and _settings_root(config, root)
+    )
+    return sorted(set(projects), key=str)
+
+
 def _process_project(
     config: Config,
     root: Path,
@@ -383,6 +433,11 @@ def _process_project(
     snapshot = load_snapshot(root)
     if snapshot.journal is not None:
         raise PendingJournalError("pending journal requires manual recovery")
+    skill_set = config.sets[selected]
+    workspace = _settings_root(config, root)
+    cleanup = workspace and not skill_set.settings_at_root
+    if cleanup and not (snapshot.state.links.keys() & DESTINATIONS):
+        return 0, False
     if snapshot.state.active_set is not None and snapshot.state.active_set != selected:
         _print_custom_conflict(
             root,
@@ -391,16 +446,20 @@ def _process_project(
         )
         return 3, False
 
-    skill_set = config.sets[selected]
+    if workspace:
+        if set(snapshot.state.links) - DESTINATIONS:
+            raise UnsafePathError("workspace has recorded skill links, refusing to remove them")
+        skill_set = skill_set.for_workspace()
     desired = _destination_map(skill_set)
     validate_managed_parents(root, tuple(set(snapshot.state.links) | set(desired)))
     _check_sources_are_outside_managed_trees(root, skill_set)
     unavailable, source_messages = _unavailable_sources(skill_set)
-    plan = plan_set(
+    plan = plan_remove(root, snapshot.state) if cleanup else plan_set(
         root,
         snapshot.state,
         desired,
         active_set=selected,
+        files=skill_set.files,
         unavailable_sources=unavailable,
     )
     if any(row.label == "conflict" for row in plan.rows):
@@ -416,6 +475,16 @@ def _process_project(
             print(f"error: selected source is unavailable: {message}", file=sys.stderr)
         return 2, False
 
+    if workspace:
+        changed = bool(plan.operations or plan.after != snapshot.state)
+        if not quiet or changed:
+            print(f"project: {root}", flush=True)
+            _print_header(selected)
+            _print_rows(root, plan.rows)
+        if changed and not dry_run:
+            execute_plan(root, snapshot.state, plan)
+        return 0, changed and not dry_run
+
     link_destinations = tuple(sorted(set(snapshot.state.links) | set(plan.after.links)))
     tracked = _tracked_destinations(root, (".skillset", *link_destinations))
     if tracked:
@@ -428,7 +497,6 @@ def _process_project(
         return 3, False
 
     exclude_path = _git_exclude(root)
-    exclude_lines = _exclude_lines(tuple(plan.after.links))
     _preflight_exclude(exclude_path)
     if dry_run:
         if not quiet or plan.operations or plan.after != snapshot.state:
@@ -438,14 +506,11 @@ def _process_project(
         return 0, False
 
     changed = bool(plan.operations or plan.after != snapshot.state)
-    with _exclude_lock(exclude_path):
-        _preflight_exclude(exclude_path)
-        if changed:
-            print(f"project: {root}", flush=True)
-            _print_header(selected)
-            _print_rows(root, plan.rows)
-            execute_plan(root, snapshot.state, plan)
-        excludes_changed = _append_missing_excludes_locked(exclude_path, exclude_lines)
+    if changed:
+        print(f"project: {root}", flush=True)
+        _print_header(selected)
+        _print_rows(root, plan.rows)
+    excludes_changed = _execute_with_excludes(root, snapshot.state, plan, exclude_path)
     if not quiet and not changed:
         print(f"project: {root}", flush=True)
         _print_header(selected)
@@ -473,7 +538,8 @@ def sync_projects(
 
     if project_root is not None:
         try:
-            root = _git_toplevel(project_root)
+            candidate = _normalized(project_root)
+            root = candidate if _settings_root(config, candidate) else _git_toplevel(project_root)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -488,7 +554,7 @@ def sync_projects(
         projects = [(root, selected)]
     else:
         try:
-            roots = discover_projects(config)
+            roots = discover_sync_targets(config)
         except OSError as exc:
             print(f"error: project discovery failed: {exc}", file=sys.stderr)
             return 1
